@@ -42,6 +42,27 @@ def decode_tensor_to_score(tensor: torch.Tensor, channels: List[Tuple[str, int]]
     return sorted(notes, key=lambda n: (n.tick, n.instrument, n.key))
 
 
+# 赤石了我去,torch.compile怎么这么慢
+@torch.jit.script
+def gpu_refractory_scan(effective_scatters: torch.Tensor, min_gap: int) -> torch.Tensor:
+    """
+    使用 JIT 编译的 C++ 级因果扫描，完美且极速地解决红石冷却间隔 (Min-Gap)
+    """
+    B, T = effective_scatters.shape
+    S = torch.zeros_like(effective_scatters, dtype=torch.float32)
+    # 初始化上一次触发时间为负数
+    last_t = torch.full((B,), -min_gap, dtype=torch.long, device=effective_scatters.device)
+
+    for t in range(T):
+        # 严格判断：原谱允许触发 & 距离上次触发超过 min_gap
+        can_fire = effective_scatters[:, t] & ((t - last_t) >= min_gap)
+        S[:, t] = can_fire.to(torch.float32)
+        # 高效张量原地更新：只有成功触发的 batch 才更新 last_t
+        last_t[can_fire] = t
+
+    return S
+
+
 class GpuBooleanScoreDecomposer:
     def __init__(
             self,
@@ -93,54 +114,54 @@ class GpuBooleanScoreDecomposer:
         seen_signatures = set()
         max_actual_len = 0
 
-        # 2. 纯代数提取：基于平移等价类的迭代基元约简 (Periodicity Reduction)
+        # 2. 纯代数提取：全张量化高阶自同构 (无显存同步断点)
         for lag in valid_lags.cpu().tolist():
+            max_steps = min(64, T // lag if not self.cyclic else 64)
+            if max_steps < 1:
+                continue
+
+            # 构造平移步长矩阵 [max_steps]
+            shifts = lag * torch.arange(1, max_steps + 1, device=self.device)
+
+            # 利用高级索引和向量化 roll 一次性生成所有阶的偏移张量 [max_steps, C, T]
             if self.cyclic:
-                M_shifted = torch.roll(M, shifts=-lag, dims=-1)
+                # 循环模式：使用高级取模索引
+                idx = (torch.arange(T, device=self.device).unsqueeze(0) - shifts.unsqueeze(1)) % T
+                M_shifted_batch = M[0][:, idx].permute(1, 0, 2)
             else:
-                M_shifted = torch.zeros_like(M)
-                if T > lag:
-                    M_shifted[:, :, :-lag] = M[:, :, lag:]
+                # 线性模式：构造遮罩
+                idx = torch.arange(T, device=self.device).unsqueeze(0) - shifts.unsqueeze(1)
+                valid_mask = (idx >= 0).unsqueeze(1)
+                idx_clamped = torch.clamp(idx, min=0)
+                M_shifted_batch = M[0][:, idx_clamped].permute(1, 0, 2) * valid_mask
 
-            # 一阶交集 K_1
-            K_current = (M * M_shifted)[0]
+            # 累积逻辑与 (Cumulative Logical AND) 计算所有阶的前缀交集 [max_steps, C, T]
+            M_expanded = M.expand(max_steps, C, T)
+            K_all_steps = M_expanded * M_shifted_batch
 
-            step = 1
-            # 只要核里还有足够多的音符，我们就不断进行高阶交集，直到把最小基元榨出来！
-            # TODO:好像可以优化
-            while K_current.sum().item() >= self.min_kernel_len:
+            # torch.cumprod 实现前缀布尔交集
+            K_all_steps = K_all_steps.cumprod(dim=0)
 
-                # 收集当前阶的核 (可能是宏观长核，也可能是高阶提纯后的微观纯净核)
+            # 批量统计剩余音符数，无须 .item()
+            K_sums = K_all_steps.sum(dim=(1, 2))
+            valid_step_mask = (K_sums >= self.min_kernel_len)
+
+            valid_indices = torch.where(valid_step_mask)[0]
+            if len(valid_indices) == 0:
+                continue
+
+            # 统一提取有效阶数并去重
+            valid_K = K_all_steps[valid_indices]
+            for K_current in valid_K:
                 nz = K_current.nonzero(as_tuple=False).tolist()
-                sig = tuple((c, t) for c, t in nz)
+                sig = tuple((c, t) for c, t in nz)  # (c, t) 签名
 
                 if sig not in seen_signatures:
                     seen_signatures.add(sig)
 
-                    # 为了防止极端的两端无限延伸，仅截取有效 bounding box
                     active_cols = torch.where(K_current.sum(dim=0) > 0)[0]
                     first_col, last_col = active_cols[0].item(), active_cols[-1].item()
-                    k_slice = K_current[:, first_col: last_col + 1]
-
-                    unique_slices.append(k_slice)
-
-                # 向更深阶数进行代数洗涤 (洗掉没有连续周期的杂音粘连)
-                step += 1
-                if step > 64:  # 防止某些极端的全局底鼓导致无限循环
-                    break
-
-                shift_val = lag * step
-                if not self.cyclic and shift_val >= T:
-                    break
-
-                if self.cyclic:
-                    M_next = torch.roll(M, shifts=-shift_val, dims=-1)
-                else:
-                    M_next = torch.zeros_like(M)
-                    M_next[:, :, :-shift_val] = M[:, :, shift_val:]
-
-                # 布尔逻辑与：核心提纯操作！
-                K_current = K_current * M_next[0]
+                    unique_slices.append(K_current[:, first_col: last_col + 1])
 
         if not unique_slices:
             return []
@@ -188,15 +209,8 @@ class GpuBooleanScoreDecomposer:
         R_gains = F.conv1d(R_padded, W)  # [1, B, T]
         effective_scatters = valid_scatters & (R_gains[0] > 0.5)
 
-        # 3. GPU 并行 Min-Gap 脉冲抑制 (Refractory Scan)
-        S = torch.zeros_like(effective_scatters, dtype=torch.float32)
-        last_t = torch.full((B,), -self.min_gap, device=self.device, dtype=torch.long)
-
-        # TODO: 好像可以优化
-        for t in range(T):
-            can_fire = effective_scatters[:, t] & ((t - last_t) >= self.min_gap)
-            S[:, t] = can_fire.float()
-            last_t = torch.where(can_fire, torch.tensor(t, device=self.device), last_t)
+        # 3. GPU 并行 Min-Gap 脉冲抑制 (C++ JIT 编译的完美因果序列)
+        S = gpu_refractory_scan(effective_scatters, self.min_gap)
 
         scatter_counts = S.sum(dim=-1)  # [B]
         valid_b = scatter_counts >= 2.0
@@ -204,6 +218,7 @@ class GpuBooleanScoreDecomposer:
         # 4. 【黑箱投影剪枝】GPU 批量支撑集反投影 (Support Pruning)
         # 剔除在残差 R 中贡献为 0 的死重音符盒
         K_eff = torch.zeros_like(W)
+        # TODO:优化性能
         for tau in range(L):
             if not self.cyclic:
                 valid_len = T - tau
@@ -296,6 +311,7 @@ class GpuBooleanScoreDecomposer:
             next_beam_candidates = []
             made_progress = False
 
+            # 优化
             for path_idx, path in enumerate(beam):
                 current_rem = int(path.R.sum().item())
                 if current_rem == 0:
@@ -385,7 +401,7 @@ class GpuBooleanScoreDecomposer:
 
                     if self.verbose and path_idx == 0 and rank_display < 5:
                         print(
-                            f"    - Cand #{rank_display + 1}: 盒数={k_size} | 跨度={cand['k_span']}t | "
+                            f"    - Cand #{rank_display + 1}: 盒数={k_size}(跨度={cand['k_span']}t) | "
                             f"触发={len(final_scatters)}次(跨度={cand['s_span']}t) |"
                             f" 净省音符={net_saved} | Score={score_scalar:.1f}"
                         )
@@ -414,7 +430,7 @@ class GpuBooleanScoreDecomposer:
             # 【修复1核心】如果整个 Beam 的所有路径都找不到任何新扩展，说明彻底榨干了，直接结束搜索
             if not made_progress:
                 if self.verbose:
-                    print("-> 无法提取更多正收益特征，搜索完美收敛。")
+                    print("-> 无法提取更多正收益特征，搜索收敛。")
                 break
 
             # 【修复2b：优胜劣汰】防止产生重复的残差状态
@@ -436,7 +452,7 @@ class GpuBooleanScoreDecomposer:
 
             if all(p.R.sum().item() == 0 for p in beam):
                 if self.verbose:
-                    print("-> 所有残差音符已被 100% 完美覆盖。")
+                    print("-> 所有残差音符已被覆盖。")
                 break
 
         best_path = beam[0]

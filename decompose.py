@@ -75,9 +75,8 @@ def decompose_command(args: DecomposeArgs):
 
     for i, layer in enumerate(result.layers):
         print(f"--- [Layer {i + 1}] 跨度: {layer.kernel_duration} ticks | 节省: {layer.noteblocks_saved} 个音符盒 ---")
-        print(f"  Kernel ({len(layer.kernel_notes)} 盒): {layer.kernel_notes}")
-        print(f"  Scatter ({len(layer.scatter_ticks)} 次触发): {layer.scatter_ticks}")
+        print(f"  Kernel ({len(layer.kernel_notes)} 盒)")
+        print(f"  Scatter ({len(layer.scatter_ticks)} 次触发)")
 
     if result.residual_notes:
         print(f"\n--- [残差直放层] ({len(result.residual_notes)} 盒) ---")
-        print(f"  Residual: {result.residual_notes}")
