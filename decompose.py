@@ -1,7 +1,4 @@
-import argparse
 from typing import Optional, List, Dict
-
-import torch
 
 import pynbs
 from decomposer import GpuBooleanScoreDecomposer, DecomposeArgs, ScoreFactor
@@ -60,6 +57,7 @@ def decompose_command(args: DecomposeArgs):
         score_factors=fac,
         cyclic=args.cyclic,
         beam_width=args.beam_width,
+        beam_extend=args.beam_extend,
         verbose=args.verbose,
         batch_size=args.batch_size,
         device=args.device

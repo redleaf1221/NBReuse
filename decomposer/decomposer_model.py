@@ -18,6 +18,7 @@ class DecomposeArgs(argparse.Namespace):
     layer_factor: float
     cyclic: bool
     beam_width: int
+    beam_extend: int
     verbose: bool
     batch_size: int
     device: Optional[str]
