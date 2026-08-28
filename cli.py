@@ -13,6 +13,7 @@ def main():
 
     parser_decompose = subparsers.add_parser("decompose", help="Decompose a score into kernels * scatters")
     parser_decompose.add_argument("nbs_file", type=str)
+    parser_decompose.add_argument("-o","--output_file", type=str, default=None)
     parser_decompose.add_argument("--min_kernel_length", type=int, default=2)
     parser_decompose.add_argument("--min_gap", type=int, default=4)
     parser_decompose.add_argument("-nbf", "--noteblock_factor", type=float, default=1.0)

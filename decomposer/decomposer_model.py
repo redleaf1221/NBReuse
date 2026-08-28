@@ -9,6 +9,7 @@ from model import NoteEvent
 
 class DecomposeArgs(argparse.Namespace):
     nbs_file: str
+    output_file: Optional[str]
     min_kernel_length: int
     min_gap: int
     noteblock_factor: float

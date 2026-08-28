@@ -1,7 +1,9 @@
-from typing import Optional, List, Dict
+import json
+from pathlib import Path
+from typing import Optional, List, Dict, Any
 
 import pynbs
-from decomposer import GpuBooleanScoreDecomposer, DecomposeArgs, ScoreFactor
+from decomposer import GpuBooleanScoreDecomposer, DecomposeArgs, ScoreFactor, DecompositionResult
 from model import NoteEvent
 from pynbs import File
 
@@ -38,8 +40,35 @@ def nbs_file_to_event_list(nbs_file: File) -> List[NoteEvent]:
                                          key=note.key))
     return note_event_list
 
+def result_to_json(result: DecompositionResult) -> dict[str, list[Any]]:
+    result_json = {"layers": []}
+    for layer in result.layers:
+        result_json["layers"].append({
+            "kernel": [],
+            "scatter": []
+        })
+        for note in layer.kernel_notes:
+            result_json["layers"][-1]["kernel"].append({
+                "tick": note.tick,
+                "instrument": note.instrument,
+                "key": note.key
+            })
+        for scatter in layer.scatter_ticks:
+            result_json["layers"][-1]["scatter"].append(scatter)
+    result_json["layers"].append({
+        "kernel": [],
+        "scatter": [0]
+    })
+    for note in result.residual_notes:
+        result_json["layers"][-1]["kernel"].append({
+            "tick": note.tick,
+            "instrument": note.instrument,
+            "key": note.key
+        })
+    return result_json
+
 def decompose_command(args: DecomposeArgs):
-    nbs_file: File = pynbs.read(args.nbs_file)
+    nbs_file: File = pynbs.read(Path(args.nbs_file))
     if args.verbose:
         print("Preprocessing score...")
     score = nbs_file_to_event_list(nbs_file)
@@ -78,3 +107,11 @@ def decompose_command(args: DecomposeArgs):
 
     if result.residual_notes:
         print(f"\n--- [残差直放层] 盒数={len(result.residual_notes)} ---")
+
+    result_json = result_to_json(result)
+    if args.output_file is None:
+        out_file = Path(args.nbs_file).with_suffix(".json")
+    else:
+        out_file = Path(args.output_file)
+    with open(out_file, "w") as f:
+        json.dump(result_json, f, indent=4)
