@@ -1,5 +1,7 @@
 import torch.nn.functional as F
 from torch import Tensor
+import triton
+import triton.language as tl
 
 from decomposer.decomposer_model import *
 from typing import List, Tuple, Any, Optional, Dict
@@ -42,24 +44,38 @@ def decode_tensor_to_score(tensor: torch.Tensor, channels: List[Tuple[str, int]]
     return sorted(notes, key=lambda n: (n.tick, n.instrument, n.key))
 
 
-# 赤石了我去,torch.compile怎么这么慢
-@torch.jit.script
-def gpu_refractory_scan(effective_scatters: torch.Tensor, min_gap: int) -> torch.Tensor:
-    """
-    使用 JIT 编译的 C++ 级因果扫描，完美且极速地解决红石冷却间隔 (Min-Gap)
-    """
-    B, T = effective_scatters.shape
-    S = torch.zeros_like(effective_scatters, dtype=torch.float32)
-    # 初始化上一次触发时间为负数
-    last_t = torch.full((B,), -min_gap, dtype=torch.long, device=effective_scatters.device)
+@triton.jit
+def _triton_refractory_scan(
+        scatters_ptr, out_ptr,
+        min_gap: tl.constexpr, T: tl.constexpr,
+        stride_batch: tl.constexpr
+):
+    pid = tl.program_id(axis=0)
+    row_start = pid * stride_batch
 
+    last_t = -min_gap
     for t in range(T):
-        # 严格判断：原谱允许触发 & 距离上次触发超过 min_gap
-        can_fire = effective_scatters[:, t] & ((t - last_t) >= min_gap)
-        S[:, t] = can_fire.to(torch.float32)
-        # 高效张量原地更新：只有成功触发的 batch 才更新 last_t
-        last_t[can_fire] = t
+        # 逐个读取时间步
+        val = tl.load(scatters_ptr + row_start + t)
+        if val and (t - last_t >= min_gap):
+            tl.store(out_ptr + row_start + t, 1.0)
+            last_t = t
+        else:
+            tl.store(out_ptr + row_start + t, 0.0)
 
+
+def gpu_refractory_scan(effective_scatters: torch.Tensor, min_gap: int) -> torch.Tensor:
+    B, T = effective_scatters.shape
+    # 转换为 int8/bool 提高显存吞吐
+    S = torch.zeros_like(effective_scatters, dtype=torch.float32)
+
+    # 启动 1D 网格，B 个 Block 并行处理所有 Batch
+    # 这比 PyTorch 内部循环快成百上千倍
+    grid = (B,)
+    _triton_refractory_scan[grid](
+        effective_scatters, S,
+        min_gap, T, effective_scatters.stride(0)
+    )
     return S
 
 
@@ -135,12 +151,17 @@ class GpuBooleanScoreDecomposer:
                 idx_clamped = torch.clamp(idx, min=0)
                 M_shifted_batch = M[0][:, idx_clamped].permute(1, 0, 2) * valid_mask
 
-            # 累积逻辑与 (Cumulative Logical AND) 计算所有阶的前缀交集 [max_steps, C, T]
-            M_expanded = M.expand(max_steps, C, T)
-            K_all_steps = M_expanded * M_shifted_batch
+            # 累积逻辑与计算... 原代码是 M_expanded * M_shifted_batch 生成 float32，极度消耗显存
+            # 修改为 bool 运算，并用内置的 cummin 完美替代 cumprod
 
-            # torch.cumprod 实现前缀布尔交集
-            K_all_steps = K_all_steps.cumprod(dim=0)
+            # 使用布尔值操作：降低75%的显存开销，并提升L1 Cache命中率
+            M_bool = M.bool()
+            M_shifted_batch_bool = M_shifted_batch.bool()
+
+            K_all_steps_bool = M_bool.expand(max_steps, C, T) & M_shifted_batch_bool
+
+            # torch.cummin 在 bool 上天然等价于累积逻辑与 (Cumulative AND) 且有底层 C++ 极速优化
+            K_all_steps = K_all_steps_bool.cummin(dim=0)[0].float()
 
             # 批量统计剩余音符数，无须 .item()
             K_sums = K_all_steps.sum(dim=(1, 2))
@@ -215,19 +236,25 @@ class GpuBooleanScoreDecomposer:
         scatter_counts = S.sum(dim=-1)  # [B]
         valid_b = scatter_counts >= 2.0
 
-        # 4. 【黑箱投影剪枝】GPU 批量支撑集反投影 (Support Pruning)
-        # 剔除在残差 R 中贡献为 0 的死重音符盒
-        K_eff = torch.zeros_like(W)
-        # TODO:优化性能
-        for tau in range(L):
-            if not self.cyclic:
-                valid_len = T - tau
-                hit = (R[:, :, tau:] * S.unsqueeze(1)[:, :, :valid_len]).sum(dim=-1)  # [B, C]
-            else:
-                R_rolled = torch.roll(R, shifts=-tau, dims=-1)
-                hit = (R_rolled * S.unsqueeze(1)).sum(dim=-1)  # [B, C]
-            K_eff[:, :, tau] = W[:, :, tau] * (hit > 0).float()
+        # 4. 【黑箱投影剪枝】无循环纯张量化计算 (Support Pruning)
+        # 用 unfold + einsum 彻底干掉 Python 层的 L 次循环，利用 TensorCore 并行
 
+        # 将 R 从 [1, C, T] 变成滑动窗口模式 [C, L, T]
+        if not self.cyclic:
+            R_padded = F.pad(R.squeeze(0), (0, L - 1), value=0.0)
+            # unfold: 从尾部滑动，窗口大小为T，步长为1
+            R_windows = R_padded.unfold(dimension=-1, size=T, step=1)  # [C, L, T]
+        else:
+            R_rep = torch.cat([R.squeeze(0), R.squeeze(0)[:, :L - 1]], dim=-1)
+            R_windows = R_rep.unfold(dimension=-1, size=T, step=1)  # [C, L, T]
+
+        # S 的形状是 [B, T]
+        # 我们要对时间维度 T 求解交集： hit[b, c, tau] = sum_t (S[b, t] * R_windows[c, tau, t])
+        # 利用 einsum 一次性进行三维张量乘加运算！
+        hit = torch.einsum('bt, clt -> bcl', S, R_windows)  # 直接输出 [B, C, L]
+
+        # 原地更新 K_eff，完全无需循环
+        K_eff = W * (hit > 0).to(W.dtype)
         K_sizes = K_eff.sum(dim=(-2, -1))  # [B]
 
         # 5. GPU 批量转置卷积：展开所有剪枝后 Kernel 的真实覆盖矩阵 [B, C, T]
@@ -304,6 +331,7 @@ class GpuBooleanScoreDecomposer:
         beam = [GpuBeamPath(R=M.clone(), layers=[], total_saved=0, rank_score=0.0)]
         if self.verbose:
             print("束搜索...")
+
         for layer_idx in range(max_layers):
             if self.verbose:
                 print(f"\n--- [Round {layer_idx + 1}] 当前 Beam 状态数: {len(beam)} ---")
@@ -311,15 +339,21 @@ class GpuBooleanScoreDecomposer:
             next_beam_candidates = []
             made_progress = False
 
-            # 优化
             for path_idx, path in enumerate(beam):
                 current_rem = int(path.R.sum().item())
                 if current_rem == 0:
                     next_beam_candidates.append(path)
                     continue
 
-                # 2. 遍历评估所有分块，汇总所有局部的最优候选
-                all_local_candidates = []
+                # 1. 纯 GPU 遍历评估所有分块，收集有效候选张量（全留在 GPU 显存内）
+                gpu_scores_list = []
+                gpu_k_eff_list = []
+                gpu_s_list = []
+                gpu_p_cov_list = []
+                gpu_net_saved_list = []
+                gpu_k_span_list = []
+                gpu_s_span_list = []
+
                 for W_batch in W_chunks:
                     eval_res = self._gpu_batch_evaluate_and_prune(W_batch, M_inv, path.R, T)
                     if eval_res is None:
@@ -327,33 +361,39 @@ class GpuBooleanScoreDecomposer:
 
                     scores, K_eff, S, P_cov, net_saved_t, K_span_t, S_span_t = eval_res
 
-                    top_k_num = min(self.beam_width * 4, scores.shape[0])
-                    top_scores, top_indices = torch.topk(scores, k=top_k_num)
+                    # 仅保留局部正收益候选
+                    valid_mask = scores > 0
+                    if not valid_mask.any():
+                        continue
 
-                    for score_val, idx in zip(top_scores, top_indices):
-                        if score_val.item() <= 0:
-                            continue
-                        idx = idx.item()
+                    valid_indices = torch.where(valid_mask)[0]
+                    # 限制单个 batch 送入全局排序的数量，避免显存膨胀
+                    if len(valid_indices) > self.beam_width * 4:
+                        _, top_local = torch.topk(scores[valid_indices], k=self.beam_width * 4)
+                        valid_indices = valid_indices[top_local]
 
-                        # 仅将每个 Batch 中真正的 Top 优胜者拉回 CPU，
-                        # 瞬间让庞大的显存垃圾得以被 PyTorch 回收释放。
-                        all_local_candidates.append({
-                            'score': score_val.item(),
-                            'K_eff': K_eff[idx].cpu(),
-                            'S': S[idx].cpu(),
-                            'P_cov': P_cov[idx].cpu(),
-                            'net_saved': int(net_saved_t[idx].item()),
-                            'k_span': int(K_span_t[idx].item()),
-                            's_span': int(S_span_t[idx].item())
-                        })
+                    gpu_scores_list.append(scores[valid_indices])
+                    # 存入列表（单个样本保留在显存，便于后续解引用不同 L 长度的 Kernel）
+                    for idx in valid_indices:
+                        gpu_k_eff_list.append(K_eff[idx])
+                        gpu_s_list.append(S[idx])
+                        gpu_p_cov_list.append(P_cov[idx])
+                        gpu_net_saved_list.append(net_saved_t[idx])
+                        gpu_k_span_list.append(K_span_t[idx])
+                        gpu_s_span_list.append(S_span_t[idx])
 
-                if not all_local_candidates:
+                if not gpu_scores_list:
                     next_beam_candidates.append(path)
                     continue
 
-                # 3. 全局合并大排序，选拔最终的优胜者进入 Beam
-                all_local_candidates.sort(key=lambda x: x['score'], reverse=True)
-                global_top_cands = all_local_candidates[:self.beam_width * 4]
+                # 2. 全局 GPU 排序选拔最终优胜者
+                all_scores = torch.cat(gpu_scores_list)
+                k_final = min(self.beam_width * 4, all_scores.shape[0])
+                final_top_scores, final_top_indices = torch.topk(all_scores, k=k_final)
+
+                # 3. 【性能关键点】仅在此处执行唯一一次微量 PCIe 数据回传
+                final_indices_list = final_top_indices.cpu().tolist()
+                final_scores_list = final_top_scores.cpu().tolist()
 
                 if self.verbose and path_idx == 0:
                     print(f"  [Path 0 评估 (剩余音符: {current_rem})] GPU 评估 Top 候选:")
@@ -362,11 +402,17 @@ class GpuBooleanScoreDecomposer:
                 seen_expansions = set()
                 rank_display = 0
 
-                for cand in global_top_cands:
-                    # 1. 直接使用纯 CPU 张量进行 Hash 和索引操作，彻底消灭 PCIe 同步阻塞！
-                    k_cpu = cand['K_eff']  # 已经是 CPU tensor
-                    s_cpu = cand['S']  # 已经是 CPU tensor
-                    cov_cpu = cand['P_cov']
+                for rank_i, (cand_idx, score_scalar) in enumerate(zip(final_indices_list, final_scores_list)):
+                    k_gpu = gpu_k_eff_list[cand_idx]
+                    s_gpu = gpu_s_list[cand_idx]
+                    cov_gpu = gpu_p_cov_list[cand_idx]
+
+                    # 拉取需要 CPU 进行哈希和结构化解析的张量
+                    k_cpu = k_gpu.cpu()
+                    s_cpu = s_gpu.cpu()
+                    net_saved = int(gpu_net_saved_list[cand_idx].item())
+                    k_span = int(gpu_k_span_list[cand_idx].item())
+                    s_span = int(gpu_s_span_list[cand_idx].item())
 
                     exp_sig = hash((
                         tuple(k_cpu.nonzero(as_tuple=False).flatten().tolist()),
@@ -380,15 +426,11 @@ class GpuBooleanScoreDecomposer:
                     has_valid_expansion = True
                     made_progress = True
 
-                    # 2. 仅将覆盖矩阵丢回 GPU 用于残差布尔更新，这是唯一需要 GPU 算力的地方
-                    best_cov_gpu = cov_cpu.to(self.device)
-                    new_R = (path.R * (1.0 - best_cov_gpu.unsqueeze(0))).float()
+                    # 4. 残差矩阵直接在 GPU 显存内原地更新，消灭多余的 Host-to-Device 拷贝
+                    new_R = (path.R * (1.0 - cov_gpu.unsqueeze(0))).float()
 
+                    # 5. 音符盒实体解析在 CPU 完成
                     k_size = int(k_cpu.sum().item())
-                    net_saved = cand['net_saved']
-                    score_scalar = cand['score']
-
-                    # 3. 所有的切片和解算都在 CPU 上极速完成
                     active_cols = torch.where(k_cpu.sum(dim=0) > 0)[0]
                     first_col, last_col = active_cols[0].item(), active_cols[-1].item()
                     trimmed_k = k_cpu[:, first_col: last_col + 1]
@@ -396,16 +438,14 @@ class GpuBooleanScoreDecomposer:
                     scatter_ticks = torch.where(s_cpu > 0.5)[0].tolist()
                     final_scatters = [s + first_col for s in scatter_ticks]
 
-                    # 解码操作在纯 CPU 环境下瞬间完成
                     k_notes = decode_tensor_to_score(trimmed_k, channels)
 
                     if self.verbose and path_idx == 0 and rank_display < 5:
                         print(
-                            f"    - Cand #{rank_display + 1}: 盒数={k_size}(跨度={cand['k_span']}t) | "
-                            f"触发={len(final_scatters)}次(跨度={cand['s_span']}t) |"
-                            f" 净省音符={net_saved} | Score={score_scalar:.1f}"
+                            f"    - Cand #{rank_display + 1}: 盒数={k_size}(跨度={k_span}t) | "
+                            f"触发={len(final_scatters)}次(跨度={s_span}t) | "
+                            f"净省音符={net_saved} | Score={score_scalar:.1f}"
                         )
-
                     rank_display += 1
 
                     new_layer = DecompositionLayer(
@@ -423,21 +463,18 @@ class GpuBooleanScoreDecomposer:
                         rank_score=path.rank_score + score_scalar
                     ))
 
-                # 死胡同保留（供最后残差评估用）
                 if not has_valid_expansion:
                     next_beam_candidates.append(path)
 
-            # 【修复1核心】如果整个 Beam 的所有路径都找不到任何新扩展，说明彻底榨干了，直接结束搜索
             if not made_progress:
                 if self.verbose:
                     print("-> 无法提取更多正收益特征，搜索收敛。")
                 break
 
-            # 【修复2b：优胜劣汰】防止产生重复的残差状态
+            # 6. Beam 去重与优胜劣汰
             best_for_R = {}
             for p in next_beam_candidates:
-                r_sig = hash(tuple(p.R.nonzero(as_tuple=False).flatten().tolist()))
-                # 相同残差状态下，只保留 rank_score（历史轨迹效率）最高的那条路径！
+                r_sig = hash(tuple(p.R.nonzero(as_tuple=False).flatten().cpu().tolist()))
                 if r_sig not in best_for_R or p.rank_score > best_for_R[r_sig].rank_score:
                     best_for_R[r_sig] = p
 

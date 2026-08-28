@@ -23,7 +23,7 @@ def main():
     parser_decompose.add_argument("-c", "--cyclic", action="store_true")
     parser_decompose.add_argument("--beam_width", type=int, default=32)
     parser_decompose.add_argument("-v", "--verbose", action="store_true")
-    parser_decompose.add_argument("--batch_size", type=int, default=512)
+    parser_decompose.add_argument("--batch_size", type=int, default=4096)
     parser_decompose.add_argument("--device", type=str, default=None)
 
     args = parser.parse_args()
