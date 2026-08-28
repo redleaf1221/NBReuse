@@ -255,29 +255,35 @@ class GpuBooleanScoreDecomposer:
             if not valid_b.any():
                 continue
 
-            # 4. Einsum 支撑集剪枝 (降维至 3D 彻底根治 OOM)
             if not self.cyclic:
-                R_pad = F.pad(R_n, (0, L - 1), value=0.0)
-                R_win = R_pad.unfold(dimension=-1, size=T, step=1)[0]  # [C, L, T]
+                R_pad = F.pad(R_n, (0, L - 1), value=0.0)  # [1, C, T+L-1]
             else:
-                R_rep = torch.cat([R_n, R_n[:, :, :L - 1]], dim=-1)
-                R_win = R_rep.unfold(dimension=-1, size=T, step=1)[0]  # [C, L, T]
+                R_pad = torch.cat([R_n, R_n[:, :, :L - 1]], dim=-1)
 
-            hit = torch.einsum('bt, clt -> bcl', S_n, R_win)  # [B_W, C, L]
-            K_eff_n = W * (hit > 0).float()  # [B_W, C, L]
-            K_sizes_n = K_eff_n.sum(dim=(-2, -1))  # [B_W]
+            # 让 R 作为图像 (Batch=C, InChannel=1)
+            R_for_conv = R_pad[0].unsqueeze(1)  # [C, 1, T+L-1]
+            # 让 S_n 作为卷积核 (OutChannel=B_W, InChannel=1)
+            S_for_conv = S_n.unsqueeze(1)  # [B_W, 1, T]
+
+            # 互相关计算完美等价于滑动点乘，输出 [C, B_W, L]
+            hit_conv = F.conv1d(R_for_conv, S_for_conv)
+            hit = hit_conv.permute(1, 0, 2)  # [B_W, C, L]
+
+            K_eff_n = W * (hit > 0).float()
+            K_sizes_n = K_eff_n.sum(dim=(-2, -1))
 
             # 5. 分组转置卷积
-            S_for_conv = S_n.unsqueeze(1).view(1, B_W, T)
-            cov_raw = F.conv_transpose1d(S_for_conv, K_eff_n, groups=B_W)  # [1, B_W * C, T+L-1]
+            S_for_transpose = S_n.unsqueeze(1).view(1, B_W, T)
+            cov_raw = F.conv_transpose1d(S_for_transpose, K_eff_n, groups=B_W)
+
             cov_reshaped = cov_raw.view(B_W, C, -1)[:, :, :T].clone()
             if self.cyclic:
                 cov_overflow = cov_raw.view(B_W, C, -1)[:, :, T:]
                 if cov_overflow.shape[-1] > 0:
                     cov_reshaped[:, :, :cov_overflow.shape[-1]] += cov_overflow
-            P_cov_n = (cov_reshaped > 0.5).float()  # [B_W, C, T]
+            P_cov_n = (cov_reshaped > 0.5).float()
 
-            # 6. 造价核算
+                # 6. 造价核算
             actual_covered = (P_cov_n * R_n[0]).sum(dim=(-2, -1))  # [B_W]
 
             k_active = (K_eff_n.sum(dim=1) > 0)
