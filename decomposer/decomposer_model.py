@@ -29,6 +29,7 @@ class DecompositionLayer:
     scatter_ticks: List[int]
     noteblocks_saved: int
     kernel_duration: int
+    scatter_duration: int
     score: float
 
 @dataclass

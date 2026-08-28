@@ -475,7 +475,8 @@ class GpuBooleanScoreDecomposer:
                         kernel_notes=k_notes,
                         scatter_ticks=final_scatters,
                         noteblocks_saved=net_saved,
-                        kernel_duration=trimmed_k.shape[-1],
+                        kernel_duration=k_span,
+                        scatter_duration=s_span,
                         score=score_scalar
                     )
 

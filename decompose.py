@@ -72,9 +72,9 @@ def decompose_command(args: DecomposeArgs):
     print(f"计算耗时: {result.time_elapsed_ms:.2f} ms\n")
 
     for i, layer in enumerate(result.layers):
-        print(f"--- [Layer {i + 1}] 跨度: {layer.kernel_duration} ticks | 节省: {layer.noteblocks_saved} 个音符盒 ---")
-        print(f"  Kernel ({len(layer.kernel_notes)} 盒)")
-        print(f"  Scatter ({len(layer.scatter_ticks)} 次触发)")
+        print(f"--- [Layer {i + 1}] 节省: {layer.noteblocks_saved} 个音符盒 ---")
+        print(f"  Kernel 盒数={len(layer.kernel_notes)}(跨度={layer.kernel_duration}t)")
+        print(f"  Scatter 触发={len(layer.scatter_ticks)}(跨度={layer.scatter_duration}t)")
 
     if result.residual_notes:
-        print(f"\n--- [残差直放层] ({len(result.residual_notes)} 盒) ---")
+        print(f"\n--- [残差直放层] 盒数={len(result.residual_notes)} ---")
