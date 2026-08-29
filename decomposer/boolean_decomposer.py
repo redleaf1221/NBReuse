@@ -4,7 +4,7 @@ import triton
 import triton.language as tl
 
 from decomposer.decomposer_model import *
-from typing import List, Tuple, Any, Optional, Dict
+from typing import List, Tuple, Optional
 import math
 import time
 
@@ -90,6 +90,7 @@ class GpuBooleanScoreDecomposer:
             beam_extend: int,
             verbose: bool,
             batch_size: int,
+            chunk_size: int,
             device: Optional[str] = None
     ):
         self.min_kernel_len = min_kernel_len
@@ -100,6 +101,7 @@ class GpuBooleanScoreDecomposer:
         self.beam_extend = beam_extend
         self.verbose = verbose
         self.batch_size = batch_size
+        self.chunk_size = chunk_size
         if device:
             self.device = torch.device(device)
         else:
@@ -220,116 +222,137 @@ class GpuBooleanScoreDecomposer:
         pad_mode = 'circular' if self.cyclic else 'constant'
         pad_val = 0.0 if self.cyclic else 1.0
 
-        # 1. 禁区卷积：全局只算 1 次，所有 Beam 共享 (极大节省算力)
         M_inv_padded = F.pad(M_inv, (0, L - 1), mode=pad_mode, value=pad_val)
         F_forbidden = F.conv1d(M_inv_padded, W)  # [1, B_W, T]
         valid_scatters = (F_forbidden[0] < 1e-3)  # [B_W, T]
+        del M_inv_padded, F_forbidden  # 立即释放
 
-        scores_out = []
-        n_idx_out = []
-        K_eff_out = []
-        S_out = []
-        P_cov_out = []
-        net_saved_out = []
-        k_span_out = []
-        s_span_out = []
+        scores_out, n_idx_out, K_eff_out, S_out = [], [], [], []
+        P_cov_out, net_saved_out, k_span_out, s_span_out = [], [], [], []
 
         fac = self.score_factors
         k_idx = torch.arange(L, device=self.device, dtype=torch.float32).view(1, L).expand(B_W, L)
         s_idx = torch.arange(T, device=self.device, dtype=torch.float32).view(1, T).expand(B_W, T)
 
-        # 核心优化：纯 GPU 异步流水线，消除 64 倍显存峰值爆炸，速度依然是满载！
+        # 核心：既保显存，又保证 100% 零质量损失
         for n in range(N_B):
-            R_n = R_beam[n:n + 1]  # [1, C, T]
-
-            # 2. 单 Beam 残差卷积
+            R_n = R_beam[n:n + 1]
             R_n_padded = F.pad(R_n, (0, L - 1), mode=pad_mode, value=0.0)
-            R_gains = F.conv1d(R_n_padded, W)  # [1, B_W, T]
-            eff_s_n = valid_scatters & (R_gains[0] > 0.5)  # [B_W, T]
+            R_gains = F.conv1d(R_n_padded, W)
+            eff_s_n = valid_scatters & (R_gains[0] > 0.5)
 
-            # 3. 冷却因果扫描
             S_n = gpu_refractory_scan(eff_s_n, self.min_gap)  # [B_W, T]
-            scatter_counts = S_n.sum(dim=-1)  # [B_W]
-            valid_b = scatter_counts >= 2.0
+            scatter_counts = S_n.sum(dim=-1)
 
-            if not valid_b.any():
+            del R_n_padded, R_gains, eff_s_n
+
+            if not (scatter_counts >= 2.0).any():
                 continue
 
             if not self.cyclic:
-                R_pad = F.pad(R_n, (0, L - 1), value=0.0)  # [1, C, T+L-1]
+                R_pad = F.pad(R_n, (0, L - 1), value=0.0)
             else:
                 R_pad = torch.cat([R_n, R_n[:, :, :L - 1]], dim=-1)
 
-            # 让 R 作为图像 (Batch=C, InChannel=1)
             R_for_conv = R_pad[0].unsqueeze(1)  # [C, 1, T+L-1]
-            # 让 S_n 作为卷积核 (OutChannel=B_W, InChannel=1)
-            S_for_conv = S_n.unsqueeze(1)  # [B_W, 1, T]
 
-            # 互相关计算完美等价于滑动点乘，输出 [C, B_W, L]
-            hit_conv = F.conv1d(R_for_conv, S_for_conv)
-            hit = hit_conv.permute(1, 0, 2)  # [B_W, C, L]
+            # 暂存当前 Parent Beam 下所有 Chunk 的有效候选
+            n_scores, n_K_eff, n_S, n_P_cov, n_net_saved, n_k_span, n_s_span = [], [], [], [], [], [], []
 
-            K_eff_n = W * (hit > 0).float()
-            K_sizes_n = K_eff_n.sum(dim=(-2, -1))
+            # 1. 微批次分块卷积（时间换空间，显存严格受控）
+            for start_b in range(0, B_W, self.chunk_size):
+                end_b = min(start_b + self.chunk_size, B_W)
+                curr_B = end_b - start_b
 
-            # 5. 分组转置卷积
-            S_for_transpose = S_n.unsqueeze(1).view(1, B_W, T)
-            cov_raw = F.conv_transpose1d(S_for_transpose, K_eff_n, groups=B_W)
+                valid_b_chunk = scatter_counts[start_b:end_b] >= 2.0
+                if not valid_b_chunk.any():
+                    continue
 
-            cov_reshaped = cov_raw.view(B_W, C, -1)[:, :, :T].clone()
-            if self.cyclic:
-                cov_overflow = cov_raw.view(B_W, C, -1)[:, :, T:]
-                if cov_overflow.shape[-1] > 0:
-                    cov_reshaped[:, :, :cov_overflow.shape[-1]] += cov_overflow
-            P_cov_n = (cov_reshaped > 0.5).float()
+                S_n_chunk = S_n[start_b:end_b]
+                W_chunk = W[start_b:end_b]
+                k_idx_chunk = k_idx[start_b:end_b]
+                s_idx_chunk = s_idx[start_b:end_b]
+                scatter_counts_chunk = scatter_counts[start_b:end_b]
 
-                # 6. 造价核算
-            actual_covered = (P_cov_n * R_n[0]).sum(dim=(-2, -1))  # [B_W]
+                S_for_conv = S_n_chunk.unsqueeze(1)
+                hit_conv = F.conv1d(R_for_conv, S_for_conv)
+                hit = hit_conv.permute(1, 0, 2)
 
-            k_active = (K_eff_n.sum(dim=1) > 0)
-            k_first = torch.where(k_active, k_idx, 1e9).min(dim=1)[0]
-            k_last = torch.where(k_active, k_idx, -1.0).max(dim=1)[0]
-            K_span = torch.clamp(k_last - k_first + 1, min=0.0)
+                K_eff_n = W_chunk * (hit > 0).float()
+                K_sizes_n = K_eff_n.sum(dim=(-2, -1))
 
-            s_active = (S_n > 0.5)
-            s_first = torch.where(s_active, s_idx, 1e9).min(dim=1)[0]
-            s_last = torch.where(s_active, s_idx, -1.0).max(dim=1)[0]
-            S_span = torch.clamp(s_last - s_first, min=0.0)
+                S_for_transpose = S_n_chunk.unsqueeze(1).view(1, curr_B, T)
+                cov_raw = F.conv_transpose1d(S_for_transpose, K_eff_n, groups=curr_B)
 
-            gross_profit = actual_covered * fac.noteblock_factor
-            cost_kernel = (K_sizes_n * fac.noteblock_factor) + (K_span * fac.kernel_delay_factor)
-            cost_scatter = (scatter_counts * fac.scatter_tap_factor) + (S_span * fac.scatter_delay_factor)
-            cost_layer = fac.layer_factor
+                cov_reshaped = cov_raw.view(curr_B, C, -1)[:, :, :T].clone()
+                if self.cyclic:
+                    cov_overflow = cov_raw.view(curr_B, C, -1)[:, :, T:]
+                    if cov_overflow.shape[-1] > 0:
+                        cov_reshaped[:, :, :cov_overflow.shape[-1]] += cov_overflow
+                P_cov_n = (cov_reshaped > 0.5).float()
 
-            scores_n = gross_profit - cost_kernel - cost_scatter - cost_layer
-            net_saved_n = actual_covered - K_sizes_n
+                del cov_raw, hit_conv, hit
 
-            invalid_mask = (~valid_b) | (K_sizes_n < self.min_kernel_len) | (scores_n <= 0)
-            scores_n[invalid_mask] = -1e9
+                actual_covered = (P_cov_n * R_n[0]).sum(dim=(-2, -1))
 
-            # 7. 局部 TopK 提取，绝不把整个显存返回去
-            valid_indices = torch.where(scores_n > 0)[0]
-            if len(valid_indices) == 0:
-                continue
+                k_active = (K_eff_n.sum(dim=1) > 0)
+                k_first = torch.where(k_active, k_idx_chunk, 1e9).min(dim=1)[0]
+                k_last = torch.where(k_active, k_idx_chunk, -1.0).max(dim=1)[0]
+                K_span = torch.clamp(k_last - k_first + 1, min=0.0)
 
-            # 选出最优的几个,送回去搜索
-            if len(valid_indices) > self.beam_extend:
-                _, top_local = torch.topk(scores_n[valid_indices], k=self.beam_extend)
-                valid_indices = valid_indices[top_local]
+                s_active = (S_n_chunk > 0.5)
+                s_first = torch.where(s_active, s_idx_chunk, 1e9).min(dim=1)[0]
+                s_last = torch.where(s_active, s_idx_chunk, -1.0).max(dim=1)[0]
+                S_span = torch.clamp(s_last - s_first, min=0.0)
 
-            scores_out.append(scores_n[valid_indices])
-            n_idx_out.append(torch.full_like(valid_indices, n))
-            K_eff_out.append(K_eff_n[valid_indices])
-            S_out.append(S_n[valid_indices])
-            P_cov_out.append(P_cov_n[valid_indices])
-            net_saved_out.append(net_saved_n[valid_indices])
-            k_span_out.append(K_span[valid_indices])
-            s_span_out.append(S_span[valid_indices])
+                gross_profit = actual_covered * fac.noteblock_factor
+                cost_kernel = (K_sizes_n * fac.noteblock_factor) + (K_span * fac.kernel_delay_factor)
+                cost_scatter = (scatter_counts_chunk * fac.scatter_tap_factor) + (S_span * fac.scatter_delay_factor)
+                cost_layer = fac.layer_factor
+
+                scores_n = gross_profit - cost_kernel - cost_scatter - cost_layer
+                net_saved_n = actual_covered - K_sizes_n
+
+                # 只保留正收益项
+                valid_mask = (valid_b_chunk) & (K_sizes_n >= self.min_kernel_len) & (scores_n > 0)
+                valid_local_idx = torch.where(valid_mask)[0]
+
+                if len(valid_local_idx) > 0:
+                    n_scores.append(scores_n[valid_local_idx])
+                    n_K_eff.append(K_eff_n[valid_local_idx])
+                    n_S.append(S_n_chunk[valid_local_idx])
+                    n_P_cov.append(P_cov_n[valid_local_idx])
+                    n_net_saved.append(net_saved_n[valid_local_idx])
+                    n_k_span.append(K_span[valid_local_idx])
+                    n_s_span.append(S_span[valid_local_idx])
+
+            del R_pad, R_for_conv, S_n
+
+            # 2. 【关键】：在收集齐该 Beam 的所有 Chunk 结果后，统一做 Top-K（保证绝对零质量损失）
+            if len(n_scores) > 0:
+                all_n_scores = torch.cat(n_scores)
+                all_n_K_eff = torch.cat(n_K_eff)
+                all_n_S = torch.cat(n_S)
+                all_n_P_cov = torch.cat(n_P_cov)
+                all_n_net_saved = torch.cat(n_net_saved)
+                all_n_k_span = torch.cat(n_k_span)
+                all_n_s_span = torch.cat(n_s_span)
+
+                k_val = min(self.beam_extend, all_n_scores.shape[0])
+                _, top_k_indices = torch.topk(all_n_scores, k=k_val)
+
+                scores_out.append(all_n_scores[top_k_indices])
+                n_idx_out.append(torch.full((k_val,), n, device=self.device))
+                K_eff_out.append(all_n_K_eff[top_k_indices])
+                S_out.append(all_n_S[top_k_indices])
+                P_cov_out.append(all_n_P_cov[top_k_indices])
+                net_saved_out.append(all_n_net_saved[top_k_indices])
+                k_span_out.append(all_n_k_span[top_k_indices])
+                s_span_out.append(all_n_s_span[top_k_indices])
 
         if not scores_out:
             return None
 
-        # 将 N_B 个 Beam 的优胜者拼成一维扁平化返回
         return (
             torch.cat(scores_out),
             torch.cat(n_idx_out),
@@ -518,6 +541,8 @@ class GpuBooleanScoreDecomposer:
                 if self.verbose:
                     print("-> 所有残差音符已被覆盖。")
                 break
+
+            torch.cuda.empty_cache()
 
         # 7. 结算还原
         best_path = beam[0]

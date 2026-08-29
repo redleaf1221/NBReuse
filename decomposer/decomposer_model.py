@@ -22,6 +22,7 @@ class DecomposeArgs(argparse.Namespace):
     beam_extend: int
     verbose: bool
     batch_size: int
+    chunk_size: int
     device: Optional[str]
 
 @dataclass

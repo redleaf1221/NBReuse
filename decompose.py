@@ -89,6 +89,7 @@ def decompose_command(args: DecomposeArgs):
         beam_extend=args.beam_extend,
         verbose=args.verbose,
         batch_size=args.batch_size,
+        chunk_size=args.chunk_size,
         device=args.device
     )
 
@@ -106,7 +107,7 @@ def decompose_command(args: DecomposeArgs):
         print(f"  Scatter 触发={len(layer.scatter_ticks)}(跨度={layer.scatter_duration}t)")
 
     if result.residual_notes:
-        print(f"\n--- [残差直放层] 盒数={len(result.residual_notes)} ---")
+        print(f"--- [残差直放层] 盒数={len(result.residual_notes)} ---")
 
     result_json = result_to_json(result)
     if args.output_file is None:
