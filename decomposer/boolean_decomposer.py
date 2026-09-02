@@ -126,9 +126,9 @@ class GpuBooleanScoreDecomposer:
         # 只要存在至少能省下 min_kernel_len 个音符的平移关系，我们就提取它
         valid_lags = torch.where(autocorr >= self.min_kernel_len)[0]
 
-        if len(valid_lags) > 512:
-            _, top_indices = torch.topk(autocorr[valid_lags], k=512)
-            valid_lags = valid_lags[top_indices]
+        # if len(valid_lags) > 512:
+        #     _, top_indices = torch.topk(autocorr[valid_lags], k=512)
+        #     valid_lags = valid_lags[top_indices]
 
         unique_slices = []
         seen_signatures = set()
